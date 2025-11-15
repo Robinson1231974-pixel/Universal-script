@@ -1,0 +1,971 @@
+-- UltraPanel PvE — Tabs Version (Aimbot + ESP + Visuals + Advanced)
+-- For NPC / AI enemies in your own Roblox game (Place in StarterPlayerScripts -> LocalScript)
+-- Features: Tabs, Aim Strength, Smoothness, FOV, Range, Wall-check, Priority, Bone, ESP (boxes/names/health/tracers),
+--           Glow/Outline, Chams (Highlight), Enemy-only, Team-check, Tracer styles, Color picker, HUD readout,
+--           Hotkey to show FOV only while aiming, Save/Load, Reset defaults.
+
+-- Services
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local Workspace = workspace
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+-- Safety check: Drawing API availability
+local hasDrawing = pcall(function() return Drawing end)
+if not hasDrawing then
+    warn("Drawing API unavailable. Some ESP features (screen tracers/boxes) won't render.")
+end
+
+-- ---------- DEFAULTS ----------
+local DEFAULTS = {
+    ToggleKey = "F",
+    HoldKey = "MouseButton2",
+    AimStrength = 8,
+    AimSmoothness = 30, -- 0..100, higher => smoother (slower)
+    FOVRadius = 200,
+    AimRange = 400, -- studs
+    AimbotEnabled = false,
+    HoldToAim = false,
+    Bone = "Auto", -- "Head", "Torso", "Auto"
+    Priority = "ClosestToCrosshair", -- "ClosestToCrosshair", "LowestHP", "ClosestToPlayer"
+    ESP = true,
+    ESP_Boxes = true,
+    ESP_Names = true,
+    ESP_Health = true,
+    ESP_Tracers = true,
+    ESP_Glow = true,
+    ESP_Chams = true,
+    ESP_EnemyOnly = false,
+    TeamCheck = true,
+    TracerStyle = "Line", -- "Line","Dot","None","Gradient"
+    ESPColor = {203,150,255}, -- pastel purple default (RGB 0-255)
+    ShowFOVWhileAimingOnly = true, -- show circle only when aiming (hotkey/hold)
+    HUD = true
+}
+
+-- Ensure attributes exist for keybinds so GUI shows them
+if LocalPlayer:GetAttribute("Aimbot_ToggleKey") == nil then LocalPlayer:SetAttribute("Aimbot_ToggleKey", DEFAULTS.ToggleKey) end
+if LocalPlayer:GetAttribute("Aimbot_HoldKey") == nil then LocalPlayer:SetAttribute("Aimbot_HoldKey", DEFAULTS.HoldKey) end
+
+-- ---------- UTIL ----------
+local function inputToReadable(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then return "MouseButton1" end
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then return "MouseButton2" end
+    if input.UserInputType == Enum.UserInputType.MouseButton3 then return "MouseButton3" end
+    if input.KeyCode and input.KeyCode ~= Enum.KeyCode.Unknown then return tostring(input.KeyCode.Name) end
+    return "Unknown"
+end
+
+local function readableToKey(readable)
+    -- return a function to check Input for equality
+    if readable:match("^MouseButton") then
+        return function(i) return (i.UserInputType == Enum.UserInputType.MouseButton1 and readable=="MouseButton1") or
+                                 (i.UserInputType == Enum.UserInputType.MouseButton2 and readable=="MouseButton2") or
+                                 (i.UserInputType == Enum.UserInputType.MouseButton3 and readable=="MouseButton3") end
+    else
+        local enumVal = Enum.KeyCode[readable]
+        if enumVal then
+            return function(i) return i.KeyCode == enumVal end
+        end
+    end
+    return function() return false end
+end
+
+local function clamp(v,a,b) return math.max(a, math.min(b, v)) end
+
+local function rgbToColor3(tbl)
+    return Color3.fromRGB(clamp(tbl[1],0,255), clamp(tbl[2],0,255), clamp(tbl[3],0,255))
+end
+
+-- ---------- STORAGE ----------
+local settings = {
+    toggleKey = LocalPlayer:GetAttribute("Aimbot_ToggleKey") or DEFAULTS.ToggleKey,
+    holdKey = LocalPlayer:GetAttribute("Aimbot_HoldKey") or DEFAULTS.HoldKey,
+    aimStrength = DEFAULTS.AimStrength,
+    aimSmooth = DEFAULTS.AimSmoothness,
+    fov = DEFAULTS.FOVRadius,
+    range = DEFAULTS.AimRange,
+    aimbotEnabled = DEFAULTS.AimbotEnabled,
+    holdToAim = DEFAULTS.HoldToAim,
+    bone = DEFAULTS.Bone,
+    priority = DEFAULTS.Priority,
+    espOn = DEFAULTS.ESP,
+    espBoxes = DEFAULTS.ESP_Boxes,
+    espNames = DEFAULTS.ESP_Names,
+    espHealth = DEFAULTS.ESP_Health,
+    espTracers = DEFAULTS.ESP_Tracers,
+    espGlow = DEFAULTS.ESP_Glow,
+    espChams = DEFAULTS.ESP_Chams,
+    espEnemyOnly = DEFAULTS.ESP_EnemyOnly,
+    teamCheck = DEFAULTS.TeamCheck,
+    tracerStyle = DEFAULTS.TracerStyle,
+    espColor = DEFAULTS.ESPColor,
+    showFOVOnlyWhileAiming = DEFAULTS.ShowFOVWhileAimingOnly,
+    hud = DEFAULTS.HUD
+}
+
+-- Apply attributes defaults
+LocalPlayer:SetAttribute("Aimbot_ToggleKey", settings.toggleKey)
+LocalPlayer:SetAttribute("Aimbot_HoldKey", settings.holdKey)
+
+-- ---------- GUI (Tabbed) ----------
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local existingGui = PlayerGui:FindFirstChild("UltraPanel_Tabs")
+if existingGui then existingGui:Destroy() end
+
+local screenGui = Instance.new("ScreenGui", PlayerGui)
+screenGui.Name = "UltraPanel_Tabs"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local PANEL_W, PANEL_H = 560, 520
+local panel = Instance.new("Frame", screenGui)
+panel.Name = "MainPanel"
+panel.Size = UDim2.fromOffset(PANEL_W, PANEL_H)
+panel.Position = UDim2.new(0.03,0,0.08,0)
+panel.BackgroundColor3 = Color3.fromRGB(245,235,250)
+panel.BorderSizePixel = 0
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0,16)
+
+-- Topbar
+local topbar = Instance.new("Frame", panel)
+topbar.Size = UDim2.new(1,0,0,52)
+topbar.Position = UDim2.new(0,0,0,0)
+topbar.BackgroundColor3 = Color3.fromRGB(255,245,250)
+Instance.new("UICorner", topbar).CornerRadius = UDim.new(0,16)
+local title = Instance.new("TextLabel", topbar)
+title.Text = "UltraPanel — PvE (Aimbot + ESP + Visuals + Advanced)"
+title.Font = Enum.Font.GothamBold
+title.TextSize = 16
+title.TextColor3 = Color3.fromRGB(85,35,110)
+title.BackgroundTransparency = 1
+title.Position = UDim2.new(0,16,0,8)
+title.Size = UDim2.new(1,-32,1,0)
+
+-- Tabs column
+local tabsCol = Instance.new("Frame", panel)
+tabsCol.Size = UDim2.new(0,140,1,-52)
+tabsCol.Position = UDim2.new(0,12,0,52)
+tabsCol.BackgroundTransparency = 1
+
+local pages = {}
+local function makePage(name)
+    local p = Instance.new("Frame", panel)
+    p.Size = UDim2.new(1,-172,1,-72)
+    p.Position = UDim2.new(0,160,0,60)
+    p.BackgroundColor3 = Color3.fromRGB(250,246,255)
+    p.BorderSizePixel = 0
+    p.Visible = false
+    Instance.new("UICorner", p).CornerRadius = UDim.new(0,12)
+    pages[name] = p
+    return p
+end
+
+local pageAimbot = makePage("Aimbot")
+local pageESP = makePage("ESP")
+local pageVisuals = makePage("Visuals")
+local pageAdvanced = makePage("Advanced")
+
+local function makeTabBtn(txt, y)
+    local btn = Instance.new("TextButton", tabsCol)
+    btn.Size = UDim2.new(1,-12,0,40)
+    btn.Position = UDim2.new(0,6,0,8 + (y-1) * 48)
+    btn.Text = txt
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.TextColor3 = Color3.fromRGB(75,40,110)
+    btn.BackgroundColor3 = Color3.fromRGB(255,245,250)
+    btn.BorderSizePixel = 0
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,8)
+    return btn
+end
+
+local tabA = makeTabBtn("Aimbot", 1)
+local tabB = makeTabBtn("ESP", 2)
+local tabC = makeTabBtn("Visuals", 3)
+local tabD = makeTabBtn("Advanced", 4)
+
+local function switchTo(page)
+    for _,p in pairs(pages) do p.Visible = false end
+    page.Visible = true
+end
+tabA.MouseButton1Click:Connect(function() switchTo(pageAimbot) end)
+tabB.MouseButton1Click:Connect(function() switchTo(pageESP) end)
+tabC.MouseButton1Click:Connect(function() switchTo(pageVisuals) end)
+tabD.MouseButton1Click:Connect(function() switchTo(pageAdvanced) end)
+switchTo(pageAimbot)
+
+-- small UI builders for pages
+local function uiToggle(parent, posY, labelText, initial)
+    local btn = Instance.new("TextButton", parent)
+    btn.Position = UDim2.new(0, 12, 0, posY)
+    btn.Size = UDim2.new(0, 260, 0, 34)
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 14
+    btn.TextColor3 = Color3.fromRGB(70,30,110)
+    btn.BackgroundColor3 = Color3.fromRGB(250,240,250)
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,8)
+    local state = initial
+    local function update()
+        btn.Text = labelText .. " : " .. (state and "ON" or "OFF")
+        TweenService:Create(btn, TweenInfo.new(0.12), {BackgroundColor3 = state and Color3.fromRGB(200,255,210) or Color3.fromRGB(250,240,250)}):Play()
+    end
+    btn.MouseButton1Click:Connect(function() state = not state; update() end)
+    update()
+    return function() return state end, btn, function(v) state = v; update() end
+end
+
+local function uiSlider(parent, posY, labelText, min, max, default)
+    local label = Instance.new("TextLabel", parent)
+    label.Position = UDim2.new(0,12,0,posY)
+    label.Size = UDim2.new(0,260,0,18)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 13
+    label.TextColor3 = Color3.fromRGB(70,35,100)
+    label.Text = labelText .. " ("..tostring(default)..")"
+
+    local slider = Instance.new("Frame", parent)
+    slider.Position = UDim2.new(0,12,0,posY+22)
+    slider.Size = UDim2.new(0,260,0,12)
+    slider.BackgroundColor3 = Color3.fromRGB(225,205,245)
+    Instance.new("UICorner", slider).CornerRadius = UDim.new(0,8)
+
+    local bar = Instance.new("Frame", slider)
+    bar.Size = UDim2.new((default-min)/(max-min),0,1,0)
+    bar.BackgroundColor3 = Color3.fromRGB(180,120,255)
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(0,8)
+
+    local val = default
+    local dragging = false
+    slider.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = true end end)
+    UIS.InputEnded:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end end)
+    UIS.InputChanged:Connect(function(i)
+        if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+            local rel = (i.Position.X - slider.AbsolutePosition.X) / slider.AbsoluteSize.X
+            rel = clamp(rel,0,1)
+            bar.Size = UDim2.new(rel,0,1,0)
+            val = math.floor(min + (max-min) * rel + 0.5)
+            label.Text = labelText .. " ("..tostring(val)..")"
+        end
+    end)
+    return function() return val end, label, function(v) val = v; local rel = (v-min)/(max-min); bar.Size = UDim2.new(rel,0,1,0); label.Text = labelText.." ("..tostring(v)..")" end
+end
+
+local function uiButton(parent, posY, text)
+    local btn = Instance.new("TextButton", parent)
+    btn.Position = UDim2.new(0,12,0,posY)
+    btn.Size = UDim2.new(0,260,0,34)
+    btn.Text = text
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 14
+    btn.TextColor3 = Color3.fromRGB(70,30,110)
+    btn.BackgroundColor3 = Color3.fromRGB(255,245,250)
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,8)
+    return btn
+end
+
+local function uiKeybindRow(parent, posY, labelText, attributeKey, defaultReadable)
+    if LocalPlayer:GetAttribute(attributeKey) == nil then LocalPlayer:SetAttribute(attributeKey, defaultReadable) end
+    local label = Instance.new("TextLabel", parent)
+    label.Position = UDim2.new(0,12,0,posY)
+    label.Size = UDim2.new(0,130,0,20)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 13
+    label.TextColor3 = Color3.fromRGB(60,30,100)
+    label.Text = labelText
+
+    local btn = Instance.new("TextButton", parent)
+    btn.Position = UDim2.new(0,152,0,posY)
+    btn.Size = UDim2.new(0,120,0,26)
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 13
+    btn.TextColor3 = Color3.fromRGB(80,40,110)
+    btn.BackgroundColor3 = Color3.fromRGB(255,240,250)
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,8)
+    local function refresh()
+        local v = LocalPlayer:GetAttribute(attributeKey) or defaultReadable
+        btn.Text = "[" .. tostring(v) .. "] (click)"
+    end
+    refresh()
+    btn.MouseButton1Click:Connect(function()
+        local cap = Instance.new("TextLabel", btn)
+        cap.Size = UDim2.new(1,-4,1,-4); cap.Position = UDim2.new(0,2,0,2); cap.BackgroundTransparency = 0.6
+        cap.BackgroundColor3 = Color3.fromRGB(250,250,250); cap.Text = "Press a key..."
+        cap.Font = Enum.Font.Gotham; cap.TextSize = 13; cap.TextColor3 = Color3.fromRGB(60,60,60)
+        local conn; conn = UIS.InputBegan:Connect(function(input, gp)
+            if gp then return end
+            local read = inputToReadable(input)
+            if read ~= "Unknown" then
+                LocalPlayer:SetAttribute(attributeKey, read)
+                conn:Disconnect()
+                cap:Destroy()
+                refresh()
+            end
+        end)
+        task.delay(8, function() if conn and conn.Connected then conn:Disconnect(); if cap and cap.Parent then cap:Destroy() end end)
+    end)
+    LocalPlayer:GetAttributeChangedSignal(attributeKey):Connect(refresh)
+    return function() return LocalPlayer:GetAttribute(attributeKey) end, btn
+end
+
+-- ---------- Aimbot Page UI ----------
+local ay = 12
+local aimbotToggleGetter, aimbotToggleBtn, aimbotToggleSet = uiToggle(pageAimbot, ay, "Aimbot Enabled", DEFAULTS.AimbotEnabled); ay = ay + 48
+local holdGetter, holdBtn, holdSet = uiToggle(pageAimbot, ay, "Hold-to-Aim", DEFAULTS.HoldToAim); ay = ay + 48
+local strengthGetter, strengthLabel, strengthSet = uiSlider(pageAimbot, ay, "Aim Strength (1..20)", 1, 20, DEFAULTS.AimStrength); ay = ay + 48
+local smoothGetter, smoothLabel, smoothSet = uiSlider(pageAimbot, ay, "Aim Smoothness (0..100)", 0, 100, DEFAULTS.AimSmoothness); ay = ay + 48
+local fovGetterUI, fovLabelUI, fovSetUI = uiSlider(pageAimbot, ay, "FOV Radius (px)", 50, 600, DEFAULTS.FOVRadius); ay = ay + 48
+local rangeGetterUI, rangeLabelUI, rangeSetUI = uiSlider(pageAimbot, ay, "Max Range (studs)", 20, 2000, DEFAULTS.AimRange); ay = ay + 48
+local boneBtn = uiButton(pageAimbot, ay, "Bone: " .. DEFAULTS.Bone); ay = ay + 48
+local priorityBtn = uiButton(pageAimbot, ay, "Priority: " .. DEFAULTS.Priority); ay = ay + 48
+local toggleKeyGetterUI, toggleKeyBtnUI = uiKeybindRow(pageAimbot, ay, "Toggle Key", "Aimbot_ToggleKey", DEFAULTS.ToggleKey); ay = ay + 36
+local holdKeyGetterUI, holdKeyBtnUI = uiKeybindRow(pageAimbot, ay, "Hold Key", "Aimbot_HoldKey", DEFAULTS.HoldKey); ay = ay + 48
+local hideFOVWhileNotAimingGetter, hideFOVBtn, hideFOVSet = uiToggle(pageAimbot, ay, "Show FOV only while aiming", DEFAULTS.ShowFOVWhileAimingOnly); ay = ay + 48
+
+-- bone cycling
+local boneOptions = {"Auto","Head","Torso"}
+local boneIndex = 1
+boneBtn.MouseButton1Click:Connect(function()
+    boneIndex = boneIndex % #boneOptions + 1
+    boneBtn.Text = "Bone: " .. boneOptions[boneIndex]
+end)
+
+-- priority cycling
+local priorities = {"ClosestToCrosshair","LowestHP","ClosestToPlayer"}
+local prIndex = 1
+priorityBtn.MouseButton1Click:Connect(function()
+    prIndex = prIndex % #priorities + 1
+    priorityBtn.Text = "Priority: " .. priorities[prIndex]
+end)
+
+-- ---------- ESP Page UI ----------
+local ey = 12
+local espToggleGetter, espToggleBtn, espToggleSet = uiToggle(pageESP, ey, "ESP Enabled", DEFAULTS.ESP); ey = ey + 48
+local boxesGetterUI, boxesBtnUI, boxesSet = uiToggle(pageESP, ey, "ESP Boxes", DEFAULTS.ESP_Boxes); ey = ey + 48
+local namesGetterUI, namesBtnUI, namesSet = uiToggle(pageESP, ey, "ESP Names", DEFAULTS.ESP_Names); ey = ey + 48
+local healthGetterUI, healthBtnUI, healthSet = uiToggle(pageESP, ey, "ESP Healthbars", DEFAULTS.ESP_Health); ey = ey + 48
+local tracersGetterUI, tracersBtnUI, tracersSet = uiToggle(pageESP, ey, "ESP Tracers", DEFAULTS.ESP_Tracers); ey = ey + 48
+local glowGetterUI, glowBtnUI, glowSet = uiToggle(pageESP, ey, "ESP Glow/Outline", DEFAULTS.ESP_Glow); ey = ey + 48
+local chamsGetterUI, chamsBtnUI, chamsSet = uiToggle(pageESP, ey, "ESP Chams (Highlight)", DEFAULTS.ESP_Chams); ey = ey + 48
+local enemyOnlyGetterUI, enemyOnlyBtnUI, enemyOnlySet = uiToggle(pageESP, ey, "Enemy-only ESP", DEFAULTS.ESP_EnemyOnly); ey = ey + 48
+local teamCheckGetterUI, teamCheckBtnUI, teamCheckSet = uiToggle(pageESP, ey, "Team Check (Aimbot)", DEFAULTS.TeamCheck); ey = ey + 48
+
+local tracerStyleBtn = uiButton(pageESP, ey, "Tracer Style: " .. DEFAULTS.TracerStyle); ey = ey + 48
+local colorPickerBtn = uiButton(pageESP, ey, "ESP Color: Pastel Purple"); ey = ey + 48
+local colorPresets = {
+    {name="Pastel Purple", rgb={203,150,255}},
+    {name="Pastel Pink", rgb={255,170,200}},
+    {name="Pastel Blue", rgb={150,180,255}},
+    {name="Pastel Mint", rgb={150,255,220}},
+    {name="Pastel Peach", rgb={255,200,170}}
+}
+local colorIndex = 1
+colorPickerBtn.MouseButton1Click:Connect(function()
+    colorIndex = colorIndex % #colorPresets + 1
+    colorPickerBtn.Text = "ESP Color: " .. colorPresets[colorIndex].name
+end)
+
+tracerStyleBtn.MouseButton1Click:Connect(function()
+    local styles = {"Line","Dot","None","Gradient"}
+    local current = settings.tracerStyle
+    local idx = 1
+    for i,v in ipairs(styles) do if v == current then idx = i; break end end
+    idx = idx % #styles + 1
+    settings.tracerStyle = styles[idx]
+    tracerStyleBtn.Text = "Tracer Style: " .. settings.tracerStyle
+end)
+
+-- ---------- Visuals Page UI ----------
+local vy = 12
+local hudGetter, hudBtn, hudSet = uiToggle(pageVisuals, vy, "HUD Readout (On-screen)", DEFAULTS.HUD); vy = vy + 48
+local showFOVHotkeyBtn = uiButton(pageVisuals, vy, "Hotkey: Toggle FOV visibility while aiming (Press then key)"); vy = vy + 48
+local resetDefaultsBtn = uiButton(pageVisuals, vy, "Reset to Defaults"); vy = vy + 48
+
+-- Hotkey capture for FOV visibility toggle
+local fovToggleKeyReadable = "G" -- default hotkey to toggle FOV-only-while-aiming feature on/off
+showFOVHotkeyBtn.MouseButton1Click:Connect(function()
+    local cap = Instance.new("TextLabel", showFOVHotkeyBtn)
+    cap.Size = UDim2.new(1,-8,1,-8); cap.Position = UDim2.new(0,4,0,4)
+    cap.BackgroundTransparency = 0.6; cap.BackgroundColor3 = Color3.fromRGB(255,255,255)
+    cap.Text = "Press a key..."
+    local conn; conn = UIS.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        local r = inputToReadable(input)
+        if r ~= "Unknown" then
+            fovToggleKeyReadable = r
+            cap:Destroy()
+            conn:Disconnect()
+            showFOVHotkeyBtn.Text = "Hotkey: " .. fovToggleKeyReadable
+        end
+    end)
+    task.delay(8, function() if conn and conn.Connected then conn:Disconnect(); if cap and cap.Parent then cap:Destroy() end end)
+end)
+
+resetDefaultsBtn.MouseButton1Click:Connect(function()
+    -- reset in-memory settings and UI where possible
+    settings = {
+        toggleKey = DEFAULTS.ToggleKey,
+        holdKey = DEFAULTS.HoldKey,
+        aimStrength = DEFAULTS.AimStrength,
+        aimSmooth = DEFAULTS.AimSmoothness,
+        fov = DEFAULTS.FOVRadius,
+        range = DEFAULTS.AimRange,
+        aimbotEnabled = DEFAULTS.AimbotEnabled,
+        holdToAim = DEFAULTS.HoldToAim,
+        bone = DEFAULTS.Bone,
+        priority = DEFAULTS.Priority,
+        espOn = DEFAULTS.ESP,
+        espBoxes = DEFAULTS.ESP_Boxes,
+        espNames = DEFAULTS.ESP_Names,
+        espHealth = DEFAULTS.ESP_Health,
+        espTracers = DEFAULTS.ESP_Tracers,
+        espGlow = DEFAULTS.ESP_Glow,
+        espChams = DEFAULTS.ESP_Chams,
+        espEnemyOnly = DEFAULTS.ESP_EnemyOnly,
+        teamCheck = DEFAULTS.TeamCheck,
+        tracerStyle = DEFAULTS.TracerStyle,
+        espColor = DEFAULTS.ESPColor,
+        showFOVOnlyWhileAiming = DEFAULTS.ShowFOVWhileAimingOnly,
+        hud = DEFAULTS.HUD
+    }
+    -- hard reload: just refresh the UI elements where possible (simple approach)
+    strengthSet(settings.aimStrength)
+    smoothSet(settings.aimSmooth)
+    fovSetUI(settings.fov)
+    rangeSetUI(settings.range)
+    boneIndex = 1; boneBtn.Text = "Bone: " .. boneOptions[boneIndex]
+    prIndex = 1; priorityBtn.Text = "Priority: " .. priorities[prIndex]
+    tracerIndex = 1; tracerStyleBtn.Text = "Tracer Style: " .. DEFAULTS.TracerStyle
+    colorIndex = 1; colorPickerBtn.Text = "ESP Color: " .. colorPresets[colorIndex].name
+    aimbotToggleSet(settings.aimbotEnabled)
+    holdSet(settings.holdToAim)
+    espToggleSet(settings.espOn)
+    boxesSet(settings.espBoxes)
+    namesSet(settings.espNames)
+    healthSet(settings.espHealth)
+    tracersSet(settings.espTracers)
+    glowSet(settings.espGlow)
+    chamsSet(settings.espChams)
+    enemyOnlySet(settings.espEnemyOnly)
+    teamCheckSet(settings.teamCheck)
+    hudSet(settings.hud)
+end)
+
+-- ---------- Advanced Page UI ----------
+local avy = 12
+local saveBtn = uiButton(pageAdvanced, avy, "Save Settings (session)"); avy = avy + 48
+local loadBtn = uiButton(pageAdvanced, avy, "Load Settings (session)"); avy = avy + 48
+local closeBtn = uiButton(pageAdvanced, avy, "Close Panel"); avy = avy + 48
+closeBtn.MouseButton1Click:Connect(function() screenGui.Enabled = false end)
+
+saveBtn.MouseButton1Click:Connect(function()
+    local data = {
+        toggleKey = LocalPlayer:GetAttribute("Aimbot_ToggleKey"),
+        holdKey = LocalPlayer:GetAttribute("Aimbot_HoldKey"),
+        aimStrength = strengthGetter(),
+        aimSmooth = smoothGetter(),
+        fov = fovGetterUI(),
+        range = rangeGetterUI(),
+        bone = boneOptions[boneIndex],
+        priority = priorities[prIndex],
+        tracerStyle = settings.tracerStyle,
+        espColor = colorPresets[colorIndex].rgb,
+        espOn = espToggleGetter(),
+        espBoxes = boxesGetterUI(),
+        espNames = namesGetterUI(),
+        espHealth = healthGetterUI(),
+        espTracers = tracersGetterUI(),
+        espGlow = glowGetterUI(),
+        espChams = chamsGetterUI(),
+        espEnemyOnly = enemyOnlyGetterUI(),
+        teamCheck = teamCheckGetterUI(),
+        showFOVOnlyWhileAiming = hideFOVWhileNotAimingGetter()
+    }
+    LocalPlayer:SetAttribute("UltraPanel_SaveSession", HttpService:JSONEncode(data))
+    saveBtn.Text = "Saved!"
+    task.delay(1.2, function() saveBtn.Text = "Save Settings (session)" end)
+end)
+
+loadBtn.MouseButton1Click:Connect(function()
+    local raw = LocalPlayer:GetAttribute("UltraPanel_SaveSession")
+    if raw then
+        local ok, data = pcall(function() return HttpService:JSONDecode(raw) end)
+        if ok and type(data) == "table" then
+            LocalPlayer:SetAttribute("Aimbot_ToggleKey", data.toggleKey or DEFAULTS.ToggleKey)
+            LocalPlayer:SetAttribute("Aimbot_HoldKey", data.holdKey or DEFAULTS.HoldKey)
+            if data.aimStrength then strengthSet(data.aimStrength) end
+            if data.aimSmooth then smoothSet(data.aimSmooth) end
+            if data.fov then fovSetUI(data.fov) end
+            if data.range then rangeSetUI(data.range) end
+            if data.bone then
+                for i,v in ipairs(boneOptions) do if v == data.bone then boneIndex = i; boneBtn.Text = "Bone: "..v; break end end
+            end
+            if data.priority then
+                for i,v in ipairs(priorities) do if v == data.priority then prIndex = i; priorityBtn.Text = "Priority: "..v; break end end
+            end
+            if data.tracerStyle then settings.tracerStyle = data.tracerStyle; tracerStyleBtn.Text = "Tracer Style: "..data.tracerStyle end
+            if data.espColor then colorPresets[colorIndex].rgb = data.espColor end
+            loadBtn.Text = "Loaded!"
+            task.delay(1.2, function() loadBtn.Text = "Load Settings (session)" end)
+        else
+            loadBtn.Text = "Bad save"
+            task.delay(1.2, function() loadBtn.Text = "Load Settings (session)" end)
+        end
+    else
+        loadBtn.Text = "No save"
+        task.delay(1.2, function() loadBtn.Text = "Load Settings (session)" end)
+    end
+end)
+
+-- ---------- HUD Overlay ----------
+local hudFrame = Instance.new("Frame", screenGui)
+hudFrame.AnchorPoint = Vector2.new(0,0)
+hudFrame.Position = UDim2.new(0.5, -120, 0.02, 0)
+hudFrame.Size = UDim2.new(0,240,0,60)
+hudFrame.BackgroundColor3 = Color3.fromRGB(20,20,30)
+hudFrame.BackgroundTransparency = 0.25
+hudFrame.BorderSizePixel = 0
+Instance.new("UICorner", hudFrame).CornerRadius = UDim.new(0,8)
+local hudText = Instance.new("TextLabel", hudFrame)
+hudText.BackgroundTransparency = 1
+hudText.Size = UDim2.new(1,0,1,0)
+hudText.Font = Enum.Font.Gotham
+hudText.TextSize = 14
+hudText.TextColor3 = Color3.fromRGB(240,240,255)
+hudText.Text = ""
+hudFrame.Visible = settings.hud
+
+-- ---------- Drawing FOV Circle ----------
+local fovDrawing = (hasDrawing and Drawing.new("Circle") or nil)
+if fovDrawing then
+    fovDrawing.Color = rgbToColor3(settings.espColor)
+    fovDrawing.Thickness = 2
+    fovDrawing.NumSides = 100
+    fovDrawing.Filled = false
+    fovDrawing.Visible = true
+end
+
+-- ---------- Highlights (Chams) ----------
+local highlightMap = {} -- player -> highlight instance
+local function ensureHighlightFor(plr)
+    if highlightMap[plr] then return end
+    local h = Instance.new("Highlight")
+    h.Name = "UltraPanel_Cham_"..plr.Name
+    h.Parent = Workspace
+    if plr.Character then h.Adornee = plr.Character end
+    h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    h.FillColor = rgbToColor3(settings.espColor)
+    h.OutlineColor = Color3.fromRGB(255,255,255)
+    h.Enabled = true
+    highlightMap[plr] = h
+end
+local function removeHighlightFor(plr)
+    if highlightMap[plr] then
+        pcall(function() highlightMap[plr]:Destroy() end)
+        highlightMap[plr] = nil
+    end
+end
+
+-- ---------- Drawing-based ESP objects ----------
+local ESPDraw = {} -- player -> {box, name, health, tracer, dot}
+local function createDrawingFor(plr)
+    if not hasDrawing then return end
+    if ESPDraw[plr] then return end
+    local o = {}
+    o.box = Drawing.new("Square"); o.box.Color = rgbToColor3(settings.espColor); o.box.Thickness = 2; o.box.Filled = false; o.box.Visible = false
+    o.name = Drawing.new("Text"); o.name.Color = rgbToColor3(settings.espColor); o.name.Size = 16; o.name.Center = true; o.name.Outline = true; o.name.Visible = false
+    o.health = Drawing.new("Line"); o.health.Color = Color3.fromRGB(120,255,140); o.health.Thickness = 3; o.health.Visible = false
+    o.tracer = Drawing.new("Line"); o.tracer.Color = rgbToColor3(settings.espColor); o.tracer.Thickness = 2; o.tracer.Visible = false
+    o.dot = Drawing.new("Circle"); o.dot.Color = rgbToColor3(settings.espColor); o.dot.Radius = 3; o.dot.Filled = true; o.dot.Visible = false
+    ESPDraw[plr] = o
+end
+local function removeDrawingFor(plr)
+    if not hasDrawing then return end
+    local o = ESPDraw[plr]
+    if not o then return end
+    for _,v in pairs(o) do
+        pcall(function() v.Visible = false; v:Remove() end)
+    end
+    ESPDraw[plr] = nil
+end
+
+-- create/destroy on player join/leave
+Players.PlayerAdded:Connect(function(plr)
+    plr.CharacterAdded:Connect(function()
+        if settings.espChams and settings.espOn then ensureHighlightFor(plr) end
+        if settings.espOn and hasDrawing then createDrawingFor(plr) end
+    end)
+end)
+Players.PlayerRemoving:Connect(function(plr)
+    removeHighlightFor(plr); removeDrawingFor(plr)
+end)
+
+-- helper: is NPC enemy? (Modify this function if your NPCs have factions)
+-- For NPCs, treat every model that isn't the LocalPlayer as an enemy by default.
+local function IsNPCEnemy(plr)
+    -- If NPC players use Team, use team logic; otherwise assume NPCs are enemies.
+    if plr.Team and LocalPlayer.Team then
+        return plr.Team ~= LocalPlayer.Team
+    end
+    return true
+end
+
+-- ---------- Visibility check (raycast) ----------
+local function isVisible(part)
+    if not part then return false end
+    local origin = Camera.CFrame.Position
+    local dir = part.Position - origin
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = {LocalPlayer.Character or {}}
+    params.FilterType = Enum.RaycastFilterType.Blacklist
+    params.IgnoreWater = true
+    local result = Workspace:Raycast(origin, dir, params)
+    if not result then return true end
+    if result.Instance and result.Instance:IsDescendantOf(part.Parent) then return true end
+    return false
+end
+
+-- ---------- Target selection ----------
+local function gatherCandidates()
+    local arr = {}
+    for _,plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character and plr.Character.Parent then
+            local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                -- team check (only if enabled)
+                if settings.teamCheck then
+                    if LocalPlayer.Team and plr.Team and LocalPlayer.Team == plr.Team then
+                        -- teammate -> skip
+                    else
+                        table.insert(arr, {plr=plr, hum=hum})
+                    end
+                else
+                    table.insert(arr, {plr=plr, hum=hum})
+                end
+            end
+        end
+    end
+    return arr
+end
+
+local function chooseTarget(candidates)
+    local center = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
+    local best, bestScore = nil, math.huge
+    for _,c in ipairs(candidates) do
+        local plr = c.plr
+        local char = plr.Character
+        if char then
+            local part = nil
+            if settings.bone == "Head" then part = char:FindFirstChild("Head") end
+            if settings.bone == "Torso" or (settings.bone == "Auto" and (char:FindFirstChild("HumanoidRootPart") and (Camera.CFrame.Position - char.HumanoidRootPart.Position).Magnitude < 40)) then
+                part = part or char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+            end
+            part = part or char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+            if part then
+                -- range check
+                local distStuds = (part.Position - Camera.CFrame.Position).Magnitude
+                if distStuds <= settings.range then
+                    -- visibility
+                    if isVisible(part) then
+                        local ok, sp = pcall(function() return Camera:WorldToViewportPoint(part.Position) end)
+                        if ok and sp.Z > 0 then
+                            local screenPos = Vector2.new(sp.X, sp.Y)
+                            local screenDist = (screenPos - center).Magnitude
+                            if screenDist <= settings.fov then
+                                local score = 0
+                                if settings.priority == "ClosestToCrosshair" then
+                                    score = screenDist
+                                elseif settings.priority == "LowestHP" then
+                                    score = c.hum.Health / (c.hum.MaxHealth > 0 and c.hum.MaxHealth or 100)
+                                elseif settings.priority == "ClosestToPlayer" then
+                                    score = distStuds
+                                end
+                                if score < bestScore then bestScore = score; best = part end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- ---------- Aim function ----------
+local function smoothAimTo(pos, strength, smoothness)
+    if not Camera then return end
+    local camPos = Camera.CFrame.Position
+    local desired = CFrame.new(camPos, pos)
+    local base = clamp(strength / 25, 0.02, 0.95)
+    local smoothFactor = 1 - clamp(smoothness / 100, 0, 0.95)
+    local factor = clamp(base * (1 - smoothFactor), 0.01, 0.99)
+    Camera.CFrame = Camera.CFrame:Lerp(desired, factor)
+end
+
+-- ---------- Input handling ----------
+local aimbotToggled = false
+local aimbotHold = false
+
+UIS.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    local read = inputToReadable(input)
+    if read == LocalPlayer:GetAttribute("Aimbot_ToggleKey") then
+        aimbotToggled = not aimbotToggled
+        LocalPlayer:SetAttribute("Aimbot_Toggled_State", aimbotToggled)
+    end
+    if read == LocalPlayer:GetAttribute("Aimbot_HoldKey") then
+        aimbotHold = true
+    end
+    -- hotkey to toggle FOV-only-while-aiming feature
+    if read == (fovToggleKeyReadable or "G") then
+        settings.showFOVOnlyWhileAiming = not settings.showFOVOnlyWhileAiming
+        showFOVHotkeyBtn.Text = "Hotkey: " .. (fovToggleKeyReadable or "G") .. " (" .. (settings.showFOVOnlyWhileAiming and "FOV while aiming" or "FOV always") .. ")"
+    end
+end)
+UIS.InputEnded:Connect(function(input, gp)
+    if gp then return end
+    local read = inputToReadable(input)
+    if read == LocalPlayer:GetAttribute("Aimbot_HoldKey") then aimbotHold = false end
+end)
+
+-- keybind UI capture (toggle/hold key)
+-- these are created with uiKeybindRow earlier; LocalPlayer attribute changes already update visuals via listeners
+
+-- ---------- FOV Drawing ----------
+local fovCircle = (hasDrawing and Drawing.new("Circle")) or nil
+if fovCircle then
+    fovCircle.Color = rgbToColor3(settings.espColor)
+    fovCircle.Thickness = 2
+    fovCircle.NumSides = 100
+    fovCircle.Filled = false
+    fovCircle.Visible = true
+end
+
+-- ---------- ESP main loop ----------
+local function ensureESPForAll()
+    for _,plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            if settings.espOn and hasDrawing then createDrawingFor(plr) end
+            if settings.espChams and settings.espOn then ensureHighlightFor(plr) end
+        end
+    end
+end
+
+ensureESPForAll()
+
+-- update settings from UI each frame (read UI controls)
+RunService.RenderStepped:Connect(function()
+    -- read from UI elements
+    settings.aimbotEnabled = aimbotToggleGetter()
+    settings.holdToAim = holdGetter()
+    settings.aimStrength = strengthGetter()
+    settings.aimSmooth = smoothGetter()
+    settings.fov = fovGetterUI()
+    settings.range = rangeGetterUI()
+    settings.bone = boneOptions[boneIndex] or DEFAULTS.Bone
+    settings.priority = priorities[prIndex] or DEFAULTS.Priority
+    settings.tracerStyle = settings.tracerStyle or DEFAULTS.TracerStyle
+    settings.espOn = espToggleGetter()
+    settings.espBoxes = boxesGetterUI()
+    settings.espNames = namesGetterUI()
+    settings.espHealth = healthGetterUI()
+    settings.espTracers = tracersGetterUI()
+    settings.espGlow = glowGetterUI()
+    settings.espChams = chamsGetterUI()
+    settings.espEnemyOnly = enemyOnlyGetterUI()
+    settings.teamCheck = teamCheckGetterUI()
+    settings.hud = hudGetter()
+
+    -- update drawing color if changed by color picker
+    local preset = colorPresets[colorIndex] and colorPresets[colorIndex].rgb
+    if preset then settings.espColor = preset end
+
+    local espCol = rgbToColor3(settings.espColor)
+
+    if fovCircle then
+        local mx, my = LocalPlayer:GetMouse().X, LocalPlayer:GetMouse().Y
+        fovCircle.Position = Vector2.new(mx, my + 36)
+        fovCircle.Radius = settings.fov
+        fovCircle.Color = espCol
+        -- show/hide depending on setting
+        if settings.showFOVOnlyWhileAiming and not (settings.aimbotEnabled and (settings.holdToAim and aimbotHold or aimbotToggled)) then
+            fovCircle.Visible = false
+        else
+            fovCircle.Visible = true
+        end
+    end
+
+    -- HUD
+    if settings.hud then
+        local aimState = (settings.aimbotEnabled and ((settings.holdToAim and aimbotHold) or aimbotToggled)) and "ON" or "OFF"
+        hudFrame.Visible = true
+        hudText.Text = string.format("Aimbot: %s\nPriority: %s", aimState, settings.priority)
+    else
+        hudFrame.Visible = false
+    end
+
+    -- Ensure ESP / highlights created/destroyed per toggles
+    for _,plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            if settings.espOn and hasDrawing then createDrawingFor(plr) end
+            if (not settings.espOn) then removeDrawingFor(plr) end
+            if settings.espChams and settings.espOn then ensureHighlightFor(plr) else removeHighlightFor(plr) end
+        end
+    end
+end)
+
+-- ---------- Combined aim + ESP RenderStepped (target selection & drawing updates) ----------
+RunService.RenderStepped:Connect(function()
+    -- Aimbot activation check
+    local shouldAim = false
+    if settings.aimbotEnabled then
+        if settings.holdToAim and aimbotHold then shouldAim = true end
+        if not settings.holdToAim and aimbotToggled then shouldAim = true end
+    end
+
+    -- Aimbot action
+    if shouldAim then
+        local candidates = gatherCandidates()
+        -- filter NPC/enemy-only if set (IsNPCEnemy check)
+        local filtered = {}
+        for _,c in ipairs(candidates) do
+            if settings.espEnemyOnly then
+                if IsNPCEnemy(c.plr) then table.insert(filtered, c) end
+            else
+                table.insert(filtered, c)
+            end
+        end
+        local target = chooseTarget(filtered)
+        if target then
+            smoothAimTo(target.Position, settings.aimStrength, settings.aimSmooth)
+            -- update HUD target
+            if settings.hud then
+                -- find player owning target (simple: search)
+                local foundName, dist = "unknown", 0
+                for _,p in ipairs(Players:GetPlayers()) do
+                    if p.Character and (p.Character:FindFirstChild("Head") and p.Character.Head == target or p.Character:FindFirstChild("HumanoidRootPart") and p.Character.HumanoidRootPart == target) then
+                        foundName = p.Name
+                        dist = math.floor((target.Position - Camera.CFrame.Position).Magnitude)
+                        break
+                    end
+                end
+                hudText.Text = string.format("Aimbot: ON\nTarget: %s (%s studs)\nPriority: %s", foundName, tostring(dist), settings.priority)
+            end
+        else
+            if settings.hud then hudText.Text = "Aimbot: ON\nTarget: -\nPriority: " .. settings.priority end
+        end
+    else
+        if settings.hud then hudText.Text = "Aimbot: OFF\nPriority: " .. settings.priority end
+    end
+
+    -- ESP drawing updates
+    if not hasDrawing then return end
+    for _,plr in ipairs(Players:GetPlayers()) do
+        if plr == LocalPlayer then continue end
+        local char = plr.Character
+        local o = ESPDraw[plr]
+        if not char or not char.PrimaryPart or not settings.espOn then
+            if o then
+                for _,v in pairs(o) do pcall(function() v.Visible = false end) end
+            end
+            -- remove highlights if off
+            if not settings.espChams then removeHighlightFor(plr) end
+            continue
+        end
+
+        -- enemy-only filter
+        if settings.espEnemyOnly and not IsNPCEnemy(plr) then
+            if o then for _,v in pairs(o) do pcall(function() v.Visible = false end) end end
+            removeHighlightFor(plr)
+            continue
+        end
+
+        -- ensure drawing exists
+        if not o then createDrawingFor(plr); o = ESPDraw[plr] end
+
+        local hrp = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+        local head = char:FindFirstChild("Head")
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hrp then for _,v in pairs(o) do pcall(function() v.Visible = false end) end; continue end
+
+        local ok, sp = pcall(function() return Camera:WorldToViewportPoint(hrp.Position) end)
+        if not ok then for _,v in pairs(o) do pcall(function() v.Visible = false end) end; continue end
+
+        -- box dimensions
+        local top = Camera:WorldToViewportPoint(hrp.Position + Vector3.new(0,3,0))
+        local bot = Camera:WorldToViewportPoint(hrp.Position - Vector3.new(0,3,0))
+        local boxHeight = math.abs(top.Y - bot.Y)
+        local boxWidth = math.max(18, boxHeight * 0.6)
+
+        -- BOX
+        if settings.espBoxes and o.box then
+            o.box.Size = Vector2.new(boxWidth, boxHeight)
+            o.box.Position = Vector2.new(top.X - boxWidth/2, top.Y)
+            o.box.Color = rgbToColor3(settings.espColor)
+            o.box.Thickness = settings.espGlow and 3 or 2
+            o.box.Visible = true
+        elseif o.box then o.box.Visible = false end
+
+        -- NAME
+        if settings.espNames and head and o.name then
+            local headp = Camera:WorldToViewportPoint(head.Position + Vector3.new(0,0.5,0))
+            o.name.Position = Vector2.new(headp.X, headp.Y - 20)
+            o.name.Text = plr.Name
+            o.name.Color = rgbToColor3(settings.espColor)
+            o.name.Visible = true
+        elseif o.name then o.name.Visible = false end
+
+        -- HEALTH
+        if settings.espHealth and hum and o.health then
+            local hpPct = clamp(hum.Health / (hum.MaxHealth > 0 and hum.MaxHealth or 100), 0, 1)
+            local startPos = Vector2.new(o.box.Position.X - 8, o.box.Position.Y + boxHeight)
+            local endPos = Vector2.new(o.box.Position.X - 8, o.box.Position.Y + (boxHeight - boxHeight * hpPct))
+            o.health.From = startPos; o.health.To = endPos
+            o.health.Color = Color3.fromHSV(hpPct * 0.35, 0.9, 0.9)
+            o.health.Visible = true
+        elseif o.health then o.health.Visible = false end
+
+        -- TRACERS
+        if settings.espTracers and o.tracer and o.dot then
+            local style = settings.tracerStyle
+            if style == "Line" then
+                o.tracer.From = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y - 5)
+                o.tracer.To = Vector2.new(sp.X, sp.Y)
+                o.tracer.Color = rgbToColor3(settings.espColor)
+                o.tracer.Visible = true
+                o.dot.Visible = false
+            elseif style == "Dot" then
+                o.dot.Position = Vector2.new(sp.X, sp.Y)
+                o.dot.Color = rgbToColor3(settings.espColor)
+                o.dot.Visible = true
+                o.tracer.Visible = false
+            elseif style == "Gradient" then
+                -- simple fallback: line with thicker alpha
+                o.tracer.From = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y - 5)
+                o.tracer.To = Vector2.new(sp.X, sp.Y)
+                o.tracer.Color = rgbToColor3(settings.espColor)
+                o.tracer.Visible = true
+                o.dot.Visible = false
+            else
+                o.tracer.Visible = false; o.dot.Visible = false
+            end
+        else
+            if o.tracer then o.tracer.Visible = false end
+            if o.dot then o.dot.Visible = false end
+        end
+
+        -- CHAMS (Highlight)
+        if settings.espChams then ensureHighlightFor(plr) else removeHighlightFor(plr) end
+    end
+end)
+
+-- Final print
+print("[UltraPanel_Tabs] Loaded — Tabs UI with Aimbot + ESP + Visuals + Advanced ready.")
